@@ -24,6 +24,9 @@ Newest first. `Unreleased` is what is on `main` and not yet tagged.
   the same process answers the result. Where an engine cannot keep it, the call goes with Google's
   documented placeholder for a call whose signature is not available. Requests to every other
   provider and model are sent as before.
+- **OpenBot Desktop's Self-Contained install says the browser opens next.** Beside Install, the
+  first screen now says your browser opens so you can sign in and get a free license key. The
+  Account step still opens the browser as soon as it appears.
 
 ## 1.2.3
 
