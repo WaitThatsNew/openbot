@@ -8,6 +8,9 @@ Newest first. `Unreleased` is what is on `main` and not yet tagged.
 
 ## Unreleased
 
+- **Text in Figtree, in every app.** The web app, OpenBot Desktop and the browser extension set
+  their text in Figtree instead of Inter, at the same sizes. Figtree has Latin letters only:
+  Cyrillic, Greek and other scripts are drawn in the computer's own face.
 - **A new Bot answers on OpenBot Desktop's Claude plan.** Since 1.2.1, a Bot made from New Bot on a
   Claude plan failed its first message with "... can't run because OpenBot's LangGraph engine isn't
   answering." On a Claude plan Desktop runs the plan's own engine, the Claude Agent SDK, and no
