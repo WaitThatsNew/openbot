@@ -1,4 +1,7 @@
-import type { UpdateReadiness } from "@openbot/shared/desktop-updates";
+import type {
+  DesktopUpdateSettings,
+  UpdateReadiness,
+} from "@openbot/shared/desktop-updates";
 import { queryOptions } from "@tanstack/react-query";
 import { desktopShell } from "./shell";
 
@@ -56,6 +59,8 @@ export type IntelligenceReadiness =
 export type DesktopAppUpdate = {
   /** The version to offer; null when there is none, or this person closed the banner on it. */
   version: string | null;
+  /** Unhidden native availability, even when the banner was dismissed. Absent on older shells. */
+  availableVersion?: string | null;
   /** The desktop app's own version. */
   current: string;
   /** Set from the click on Update and restart until the app restarts. */
@@ -74,6 +79,14 @@ export type DesktopAppUpdate = {
    * before the app starts on it, and absent from a desktop app older than the field.
    */
   ready?: UpdateReadiness | null;
+  notes?: string | null;
+  phase?:
+    | "checking"
+    | "downloading"
+    | "verifying"
+    | "installing"
+    | "restarting"
+    | null;
 };
 
 /**
@@ -86,6 +99,7 @@ export type DesktopAppUpdateCheck =
       version: string;
       current: string;
       ready?: UpdateReadiness | null;
+      notes?: string | null;
     }
   | { found: "upToDate"; current: string }
   | { found: "installing"; version: string; current: string }
@@ -152,6 +166,7 @@ export const desktopKeys = {
   status: (memory: boolean) => ["desktop", "status", { memory }] as const,
   intelligence: ["desktop", "intelligence"] as const,
   appUpdate: ["desktop", "app-update"] as const,
+  updateSettings: ["desktop", "update-settings"] as const,
 };
 
 const PLUGIN = "plugin:openbot-desktop";
@@ -323,4 +338,15 @@ export function diagnostics(
       ? [`  containers: ${parts(status.intelligenceContainers)}`]
       : []),
   ].join("\n");
+}
+
+/** Old shells have no channel chooser. A refused command never grants preview access. */
+export function desktopUpdateSettingsQueryOptions() {
+  return queryOptions({
+    queryKey: desktopKeys.updateSettings,
+    queryFn: (): Promise<DesktopUpdateSettings> =>
+      invokeDesktop("update_settings"),
+    enabled: desktopShell() !== null,
+    retry: false,
+  });
 }
