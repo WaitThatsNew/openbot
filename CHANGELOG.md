@@ -8,6 +8,11 @@ Newest first. `Unreleased` is what is on `main` and not yet tagged.
 
 ## Unreleased
 
+- **Onboarding in its new look.** The steps sit in one window, the words on the left and the
+  picture on the right. Welcome and OpenBot for Business play short videos of what OpenBot does,
+  drawn inverted in dark; with reduced motion each holds its first frame. The videos add about
+  6.5 MB to the app, loaded only during onboarding.
+
 - **A dropdown with less room than its options scrolls to all of them.** Zoomed in, or near the
   window's edge, a dropdown such as a Bot's Notifications showed a scroll arrow that didn't scroll,
   so its last option ("Nothing") couldn't be reached. Its arrow, the wheel, a trackpad and the
