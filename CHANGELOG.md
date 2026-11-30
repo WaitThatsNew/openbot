@@ -8,6 +8,14 @@ Newest first. `Unreleased` is what is on `main` and not yet tagged.
 
 ## Unreleased
 
+- **A Bot on Gemini 3 or later finishes what it started with a tool, on every engine.** 1.2.2 fixed
+  this on the LangGraph engines. On Google ADK, AG2, CrewAI, Langroid, Mastra and Strands, a Bot on a
+  Gemini key saved in Settings or OpenBot Desktop, or on OpenBot Cloud's AI connection, still stopped
+  once a tool's result came back, with Google's "Function call is missing a thought_signature". CrewAI
+  now sends each call back with the signature Gemini gave it, as LangGraph does, and so does ADK when
+  the same process answers the result. Where an engine cannot keep it, the call goes with Google's
+  documented placeholder for a call whose signature is not available. Requests to every other
+  provider and model are sent as before.
 - **OpenBot Desktop's Self-Contained install says the browser opens next.** Beside Install, the
   first screen now says your browser opens so you can sign in and get a free license key. The
   Account step still opens the browser as soon as it appears.
