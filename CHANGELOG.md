@@ -154,6 +154,14 @@ Newest first. `Unreleased` is what is on `main` and not yet tagged.
   question.
 - A relative time that rounds up to the end of its unit reads in the next unit: "1 minute ago", not
   "60 seconds ago", and "yesterday", not "24 hours ago".
+- **A Conversations page, and the web app inside a phone app.** `/conversations` lists every
+  conversation, pinned first, with search and New conversation, as the sidebar's Conversations
+  panel does. Nothing links to it from the sidebar. Inside a phone app that shows the web app in a
+  native shell (it names itself in its user agent) the web app draws only the page, without its
+  sidebar, and leaves sign-in and notifications to the shell. There its Chats and Bots tabs are the
+  sidebar's own Conversations and Bots panels, full width; every page under a tab has Back, which
+  returns to where it was opened inside that tab; and each tab keeps its place when another is
+  opened. A browser, and OpenBot Desktop, behave as before.
 
 **Bots.**
 
