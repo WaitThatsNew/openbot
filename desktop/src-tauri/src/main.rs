@@ -125,6 +125,8 @@ struct Shell {
     waiting_notice_page: Mutex<Option<String>>,
     /// A newer OpenBot Desktop, as the feed last said, and an install of it under way.
     app_update: app_update::Known,
+    update_ui_ready: std::sync::atomic::AtomicBool,
+    update_preferences: Mutex<()>,
     /// Wakes the thread that gets a newer version ready when the feed names one.
     update_ready: update_ready::Nudge,
     /// The app connected to an OpenBot that runs somewhere else: its relay and sign-in while the
@@ -2544,15 +2546,21 @@ fn watch_for_app_updates<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
                     true
                 },
                 || {
-                    let answer = feed.read();
+                    let shell = handle.state::<Shell>();
+                    let Ok(_check) = shell.app_update.begin_check() else {
+                        return;
+                    };
+                    let answer = feed.read_with_notes();
                     match &answer {
-                        Ok(Some(newer)) => log::info!("[app update] {newer} is available"),
+                        Ok(Some(newer)) => {
+                            log::info!("[app update] {} is available", newer.version)
+                        }
                         Ok(None) => log::info!("[app update] up to date"),
                         Err(error) => {
                             log::warn!("[app update] could not read the update feed: {error}")
                         }
                     }
-                    handle.state::<Shell>().app_update.record(&answer);
+                    handle.state::<Shell>().app_update.record_release(&answer);
                     if matches!(answer, Ok(Some(_))) {
                         handle.state::<Shell>().update_ready.nudge();
                     }
@@ -3155,6 +3163,58 @@ fn app_update_feed<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Option<app_u
     )
 }
 
+/// The existing connected account API names an email but does not attest verification or
+/// publisher preview access. Neither a local page nor a self-hosted server can authorize it.
+fn preview_updates_eligible<R: tauri::Runtime>(_app: &tauri::AppHandle<R>) -> bool {
+    false
+}
+
+fn update_settings_now<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+) -> openbot_desktop_lib::update_channels::Settings {
+    use openbot_desktop_lib::update_channels::{self, Feeds};
+    let configured = app_update_feed(app).is_some();
+    match app.path().app_config_dir() {
+        Ok(config) => update_channels::settings(
+            &config,
+            preview_updates_eligible(app),
+            configured,
+            &Feeds::compiled(),
+        ),
+        Err(_) => update_channels::Settings {
+            channel: update_channels::Channel::Stable,
+            available_channels: vec![update_channels::Channel::Stable],
+            preview_eligible: false,
+            updates_itself: configured,
+        },
+    }
+}
+
+fn set_update_channel_now<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    channel: openbot_desktop_lib::update_channels::Channel,
+    acknowledged_preview_risk: bool,
+) -> Result<openbot_desktop_lib::update_channels::Settings, String> {
+    use openbot_desktop_lib::update_channels::{self, Feeds};
+    let shell = app.state::<Shell>();
+    let _preferences = shell.update_preferences.lock().unwrap();
+    if shell.app_update.installing() {
+        return Err("Wait for the current update before changing channels.".into());
+    }
+    let config = app
+        .path()
+        .app_config_dir()
+        .map_err(|error| error.to_string())?;
+    update_channels::select(
+        &config,
+        channel,
+        acknowledged_preview_risk,
+        preview_updates_eligible(app),
+        app_update_feed(app).is_some(),
+        &Feeds::compiled(),
+    )
+}
+
 /// Read the update feed now, because somebody asked, and keep the answer for the banner too.
 async fn check_app_update_now<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
@@ -3199,6 +3259,26 @@ async fn check_app_update_for_page<R: tauri::Runtime>(
 /// offer with Update and restart, up to date, or couldn't check. Not now closes the offer on that
 /// version, as it does in the windows.
 fn check_for_updates_from_menu(app: tauri::AppHandle) {
+    if app
+        .state::<Shell>()
+        .update_ui_ready
+        .load(std::sync::atomic::Ordering::SeqCst)
+    {
+        if let Some(window) = app.get_webview_window("main") {
+            if window.url().ok().is_some_and(|url| {
+                matches!(
+                    window_page(&app, &url),
+                    WindowPage::OwnedApp | WindowPage::LocalApp
+                )
+            }) && window
+                .eval("window.dispatchEvent(new CustomEvent('openbot:show-update'))")
+                .is_ok()
+            {
+                bring_to_front(&app, "Check for Updates was chosen in the menu");
+                return;
+            }
+        }
+    }
     tauri::async_runtime::spawn(async move {
         let asked = check_app_update_now(app.clone()).await;
         if let Err(error) = &asked {
@@ -3221,7 +3301,9 @@ fn check_for_updates_from_menu(app: tauri::AppHandle) {
             }
             tauri::async_runtime::spawn(async move {
                 // Returns only when it failed: on success the app restarts into the new version.
-                if let Err(problem) = install_app_update_now(answering.clone()).await {
+                if let Err(problem) =
+                    install_app_update_selected(answering.clone(), Some(version)).await
+                {
                     show_prompt(
                         &answering,
                         app_update::install_failed(&problem.said),
@@ -3325,9 +3407,26 @@ minisign signature does not match the public key compiled into this build.
 async fn install_app_update_now<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
 ) -> Result<(), Problem> {
+    install_app_update_selected(app, None).await
+}
+
+/// The selected and legacy entry points share request and final-failure diagnostics.
+async fn install_app_update_selected<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    version: Option<String>,
+) -> Result<(), Problem> {
     log::info!("[app update] asked to install the update");
     // Returns only when it failed: on success the app has restarted.
-    let installed = install_app_update_steps(app).await;
+    let installed = async {
+        let approved = version
+            .map(|version| {
+                semver::Version::parse(&version)
+                    .map_err(|_| Problem::plain("That isn't a version of OpenBot."))
+            })
+            .transpose()?;
+        install_app_update_steps(app, approved).await
+    }
+    .await;
     if let Err(problem) = &installed {
         log::error!(
             "[app update] install failed: {}",
@@ -3339,6 +3438,7 @@ async fn install_app_update_now<R: tauri::Runtime>(
 
 async fn install_app_update_steps<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
+    approved: Option<semver::Version>,
 ) -> Result<(), Problem> {
     use tauri_plugin_updater::UpdaterExt;
     // The one condition the updater plugin is registered on (see `setup`).
@@ -3351,24 +3451,26 @@ async fn install_app_update_steps<R: tauri::Runtime>(
     // Usage data: started as the download begins, failed here when this version sees it fail. A
     // successful install is completed by the version it restarts into.
     let attempt = desktop_telemetry::AppUpdate::default();
+    let expected = approved.or_else(|| app.state::<Shell>().app_update.newer());
     let installed = async {
-        let (update, bytes) = download_app_update_recorded(&app, &attempt, &feeds, |feed| {
-            let handle = app.clone();
-            let stopped_by_installer = stopped.clone();
-            let mut builder = app
-                .updater_builder()
-                // Runs on Windows only, in place of the updater's own cleanup, which this
-                // ends with.
-                .on_before_exit(move || {
-                    stopped_by_installer.store(true, std::sync::atomic::Ordering::SeqCst);
-                    stop_before_installer(&handle);
-                });
-            if let Some(feed) = feed {
-                builder = builder.endpoints(vec![feed])?;
-            }
-            builder.build()
-        })
-        .await?;
+        let (update, bytes) =
+            download_app_update_recorded(&app, &attempt, &feeds, expected.as_ref(), |feed| {
+                let handle = app.clone();
+                let stopped_by_installer = stopped.clone();
+                let mut builder = app
+                    .updater_builder()
+                    // Runs on Windows only, in place of the updater's own cleanup, which this
+                    // ends with.
+                    .on_before_exit(move || {
+                        stopped_by_installer.store(true, std::sync::atomic::Ordering::SeqCst);
+                        stop_before_installer(&handle);
+                    });
+                if let Some(feed) = feed {
+                    builder = builder.endpoints(vec![feed])?;
+                }
+                builder.build()
+            })
+            .await?;
         if app
             .state::<Shell>()
             .update_cancelled
@@ -3379,7 +3481,9 @@ async fn install_app_update_steps<R: tauri::Runtime>(
                 "OpenBot was stopped before the update was installed.",
             ));
         }
-        app.state::<Shell>().app_update.restarting();
+        app.state::<Shell>()
+            .app_update
+            .set_phase(app_update::UpdatePhase::Installing);
         match tauri::async_runtime::spawn_blocking(move || update.install(bytes)).await {
             Ok(Ok(())) => Ok(()),
             Ok(Err(error)) => {
@@ -3420,6 +3524,7 @@ async fn install_app_update_steps<R: tauri::Runtime>(
         Ok(Err(error)) => log::warn!("[app update] stopping OpenBot before the restart: {error}"),
         Err(error) => log::warn!("[app update] stopping OpenBot before the restart: {error}"),
     }
+    app.state::<Shell>().app_update.restarting();
     log::info!("[app update] installed; restarting into it");
     restart_into_update(&app)
 }
@@ -3439,11 +3544,13 @@ so the window's progress starts again for the second.
 */
 async fn download_app_update(
     feeds: &[reqwest::Url],
+    expected: Option<&semver::Version>,
     updater: impl Fn(
         Option<reqwest::Url>,
     ) -> tauri_plugin_updater::Result<tauri_plugin_updater::Updater>,
     begin: impl Fn(&tauri_plugin_updater::Update),
     on_chunk: impl Fn(usize, Option<u64>),
+    on_download_finish: impl Fn(),
 ) -> Result<(tauri_plugin_updater::Update, Vec<u8>), DownloadFailed> {
     let failed = |e: tauri_plugin_updater::Error| DownloadFailed {
         class: desktop_telemetry::update_failure(&e),
@@ -3471,13 +3578,19 @@ async fn download_app_update(
         )
     };
     let update = check(None).await?;
+    approve_update_target(expected, &update.version)?;
+    // Legacy callers may omit an approved target. Their first selected release still owns every retry.
+    let selected = semver::Version::parse(&update.version).map_err(|error| DownloadFailed {
+        class: telemetry::UpdateFailureClass::Unknown,
+        problem: Problem::from(error.to_string()),
+    })?;
     log::info!(
         "[app update] downloading {} from {}",
         update.version,
         update.download_url
     );
     begin(&update);
-    let error = match update.download(&on_chunk, || {}).await {
+    let error = match update.download(&on_chunk, &on_download_finish).await {
         Ok(bytes) => {
             downloaded(&update);
             return Ok((update, bytes));
@@ -3492,15 +3605,37 @@ async fn download_app_update(
         update.download_url
     );
     let update = check(Some(feed)).await?;
+    approve_update_target(Some(&selected), &update.version)?;
     log::info!(
         "[app update] downloading {} from {}",
         update.version,
         update.download_url
     );
     begin(&update);
-    let bytes = update.download(&on_chunk, || {}).await.map_err(failed)?;
+    let bytes = update
+        .download(&on_chunk, &on_download_finish)
+        .await
+        .map_err(failed)?;
     downloaded(&update);
     Ok((update, bytes))
+}
+
+/// A new feed response cannot substitute an unapproved release during a download or mirror retry.
+fn approve_update_target(
+    expected: Option<&semver::Version>,
+    found: &str,
+) -> Result<(), DownloadFailed> {
+    if expected
+        .is_some_and(|expected| semver::Version::parse(found).ok().as_ref() != Some(expected))
+    {
+        return Err(DownloadFailed {
+            class: telemetry::UpdateFailureClass::Unknown,
+            problem: Problem::plain(
+                "The available update changed. Check for updates again before installing.",
+            ),
+        });
+    }
+    Ok(())
 }
 
 /// A check or download that failed: what the person is told, and its class for usage data.
@@ -3516,18 +3651,27 @@ async fn download_app_update_recorded<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     attempt: &desktop_telemetry::AppUpdate,
     feeds: &[reqwest::Url],
+    expected: Option<&semver::Version>,
     updater: impl Fn(
         Option<reqwest::Url>,
     ) -> tauri_plugin_updater::Result<tauri_plugin_updater::Updater>,
 ) -> Result<(tauri_plugin_updater::Update, Vec<u8>), Problem> {
     download_app_update(
         feeds,
+        expected,
         updater,
         |update| {
             attempt.begin(app, &update.version);
-            app.state::<Shell>().app_update.begin_install();
+            app.state::<Shell>()
+                .app_update
+                .begin_install_for(semver::Version::parse(&update.version).ok().as_ref());
         },
         |chunk, total| app.state::<Shell>().app_update.downloaded(chunk, total),
+        || {
+            app.state::<Shell>()
+                .app_update
+                .set_phase(app_update::UpdatePhase::Verifying)
+        },
     )
     .await
     .map_err(|failed| {
@@ -15037,6 +15181,11 @@ fn main() {
             if window.label() == "main" {
                 match payload.event() {
                     tauri::webview::PageLoadEvent::Started => {
+                        window
+                            .app_handle()
+                            .state::<Shell>()
+                            .update_ui_ready
+                            .store(false, std::sync::atomic::Ordering::SeqCst);
                         desktop_stall::page_loaded(window, page == WindowPage::Setup);
                     }
                     tauri::webview::PageLoadEvent::Finished if page == WindowPage::Setup => {
@@ -15674,6 +15823,108 @@ mod update_download_fallback_tests {
             .into_bytes()
     }
 
+    fn updater_app(endpoints: &[String]) -> tauri::App<tauri::test::MockRuntime> {
+        let mut context = tauri::test::mock_context(tauri::test::noop_assets());
+        context.config_mut().plugins.0.insert("updater".into(), serde_json::json!({
+            "pubkey": PUBKEY, "endpoints": endpoints, "dangerousInsecureTransportProtocol": true,
+        }));
+        use tauri_plugin_updater as updater_plugin;
+        tauri::test::mock_builder()
+            .manage(Shell::default())
+            .plugin(updater_plugin::Builder::new().build())
+            .build(context)
+            .unwrap()
+    }
+
+    #[test]
+    fn legacy_download_freezes_the_first_release_before_a_mirror_retry() {
+        let _ports = test_support::hold_ports();
+        let mirror_archive = Arc::new(Mutex::new(String::new()));
+        let first_archive = mirror_archive.clone();
+        let (mirror, _) = serve(move |path| {
+            (path == "/latest.json").then(|| feed(&first_archive.lock().unwrap()))
+        });
+        *mirror_archive.lock().unwrap() = format!("{mirror}/missing-package");
+        let fallback_archive = Arc::new(Mutex::new(String::new()));
+        let second_archive = fallback_archive.clone();
+        let (fallback, asked) = serve(move |path| match path {
+            "/latest.json" => {
+                let mut body: serde_json::Value =
+                    serde_json::from_slice(&feed(&second_archive.lock().unwrap())).unwrap();
+                body["version"] = "100.0.0".into();
+                Some(serde_json::to_vec(&body).unwrap())
+            }
+            "/package" => Some(PACKAGE.to_vec()),
+            _ => None,
+        });
+        *fallback_archive.lock().unwrap() = format!("{fallback}/package");
+        let app = updater_app(&[
+            format!("{mirror}/latest.json"),
+            format!("{fallback}/latest.json"),
+        ]);
+        let endpoints = app_update::endpoints(app.config().plugins.0.get("updater")).unwrap();
+        let downloaded = tauri::async_runtime::block_on(download_app_update(
+            &endpoints,
+            None,
+            |feed| {
+                use tauri_plugin_updater::UpdaterExt;
+                let mut builder = app.updater_builder().on_before_exit(|| {});
+                if let Some(feed) = feed {
+                    builder = builder.endpoints(vec![feed])?;
+                }
+                builder.build()
+            },
+            |_| {},
+            |_, _| {},
+            || {},
+        ));
+        assert!(
+            downloaded.is_err(),
+            "a mirror cannot substitute 100.0.0 for the first selected 99.0.0"
+        );
+        assert_eq!(
+            *asked.lock().unwrap(),
+            ["/latest.json"],
+            "the substituted package is never downloaded"
+        );
+    }
+
+    #[test]
+    fn accepting_a_captured_offer_does_not_install_a_later_known_release() {
+        let _ports = test_support::hold_ports();
+        let (base, asked) = serve(move |path| {
+            (path == "/latest.json").then(|| feed("https://updates.example/package"))
+        });
+        let app = updater_app(&[format!("{base}/latest.json")]);
+        let offer = app_update::Asked::Available {
+            version: "98.0.0".into(),
+            current: "0.1.0".into(),
+            ready: None,
+            notes: None,
+        };
+        let captured = match offer {
+            app_update::Asked::Available { version, .. } => version,
+            _ => unreachable!(),
+        };
+        app.state::<Shell>()
+            .app_update
+            .record(&Ok(Some(semver::Version::parse("99.0.0").unwrap())));
+        let result = tauri::async_runtime::block_on(install_app_update_selected(
+            app.handle().clone(),
+            Some(captured),
+        ));
+        assert!(result
+            .unwrap_err()
+            .said
+            .contains("available update changed"));
+        assert_eq!(*asked.lock().unwrap(), ["/latest.json"]);
+        assert!(!app.state::<Shell>().app_update.installing());
+        assert!(!app
+            .state::<Shell>()
+            .updating
+            .load(std::sync::atomic::Ordering::SeqCst));
+    }
+
     /// Every line logged, kept for the test to read.
     static LOGGED: Mutex<Vec<String>> = Mutex::new(Vec::new());
     struct Keep;
@@ -15685,6 +15936,48 @@ mod update_download_fallback_tests {
             LOGGED.lock().unwrap().push(record.args().to_string());
         }
         fn flush(&self) {}
+    }
+
+    #[test]
+    fn selected_and_legacy_installs_log_requests_and_final_failures() {
+        if test_support::isolated_process("update_download_fallback_tests::selected_and_legacy_installs_log_requests_and_final_failures") { return; }
+        log::set_boxed_logger(Box::new(Keep)).unwrap();
+        log::set_max_level(log::LevelFilter::Info);
+        let app = tauri::test::mock_builder()
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        assert!(
+            tauri::async_runtime::block_on(install_app_update_now(app.handle().clone())).is_err()
+        );
+        assert!(tauri::async_runtime::block_on(install_app_update_selected(
+            app.handle().clone(),
+            Some("99.0.0".into())
+        ))
+        .is_err());
+        assert!(tauri::async_runtime::block_on(install_app_update_selected(
+            app.handle().clone(),
+            Some("invalid".into())
+        ))
+        .is_err());
+        let logged = LOGGED.lock().unwrap();
+        assert_eq!(
+            logged
+                .iter()
+                .filter(|line| line.as_str() == "[app update] asked to install the update")
+                .count(),
+            3
+        );
+        assert_eq!(
+            logged
+                .iter()
+                .filter(|line| line.starts_with("[app update] install failed:"))
+                .count(),
+            3
+        );
+        assert!(logged
+            .iter()
+            .any(|line| line.contains("can't update itself")));
+        assert!(logged.iter().any(|line| line.contains("isn't a version")));
     }
 
     /**
@@ -15743,6 +16036,7 @@ mod update_download_fallback_tests {
         let received = std::sync::atomic::AtomicUsize::new(0);
         let (update, bytes) = tauri::async_runtime::block_on(download_app_update(
             &feeds,
+            None,
             |feed| {
                 use tauri_plugin_updater::UpdaterExt;
                 let mut builder = app.updater_builder().on_before_exit(|| {});
@@ -15757,6 +16051,7 @@ mod update_download_fallback_tests {
             |chunk, _| {
                 received.fetch_add(chunk, std::sync::atomic::Ordering::SeqCst);
             },
+            || {},
         ))
         .expect("the update downloads from GitHub's feed");
 
@@ -15845,6 +16140,7 @@ mod update_download_fallback_tests {
                     app.handle(),
                     &attempt,
                     &feeds,
+                    None,
                     |feed| {
                         use tauri_plugin_updater::UpdaterExt;
                         let mut builder = app.updater_builder().on_before_exit(|| {});
@@ -29461,5 +29757,19 @@ fn main() {
         );
         none_outlived(&bin, asked);
         let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[cfg(test)]
+mod approved_update_tests {
+    use super::*;
+
+    #[test]
+    fn a_feed_or_mirror_cannot_replace_the_release_the_person_approved() {
+        let approved = semver::Version::parse("2.0.0").unwrap();
+        assert!(approve_update_target(Some(&approved), "2.0.0").is_ok());
+        assert!(approve_update_target(Some(&approved), "2.0.1").is_err());
+        assert!(approve_update_target(Some(&approved), "not-a-version").is_err());
+        assert!(approve_update_target(None, "2.0.1").is_ok());
     }
 }

@@ -5,9 +5,10 @@
 //! shell what to offer; neither reaches the network itself. A browser showing a self-hosted
 //! OpenBot has no shell to ask, so it never asks the feed anything.
 //!
-//! Offered only where the updater can install it: a stable, unpinned build whose configuration
-//! carries `plugins.updater` (the signed Mac and Windows releases). The feed is that block's own
-//! `endpoints`, read in the updater's order, so the banner and the install read the same file.
+//! Offered only where the updater can install it: a stable, unpinned build, or an internal build
+//! deliberately compiled for preview delivery, with `plugins.updater` configuration. Ordinary
+//! internal builds and candidates remain excluded. The feed uses that block's `endpoints`, read
+//! in the updater's order, so the banner and the install read the same file.
 //!
 //! The person can close the banner. That is kept per version in the app's config directory, and
 //! a newer version than the one they closed brings it back.
@@ -43,12 +44,22 @@ pub const DISMISSED_FILE: &str = "app-update.json";
 
 /// The version this build is offered newer ones against, or `None` when it is offered none.
 ///
-/// The builds the updater serves: a stable release that is not pinned. Candidates (`-rc.N`,
-/// `-beta.N`) are pinned to the release they were made from and carry no updater, so an offer there
-/// could never be installed. Internal builds (`0.3.4-internal.<commits>.g…` after 0.3.3) are made from
-/// any branch, so no release is sure to contain what one runs; the next internal build replaces it.
+/// Stable releases must not be pinned. Ordinary internal builds can come from any branch, so
+/// they and candidates (`-rc.N`, `-beta.N`) are not offered updates. An internal build deliberately
+/// compiled for preview delivery, with its matching compiled HTTPS endpoint, is the exception:
+/// it can use the updater even when its runtime deployment is pinned. `Feed::of` also requires
+/// updater configuration before it offers discovery.
 pub fn offered_against(version: &Version, pinned: bool) -> Option<Version> {
-    (!pinned && version.pre.is_empty()).then(|| version.clone())
+    offered_against_with_preview(version, pinned, crate::update_channels::preview_build())
+}
+
+fn offered_against_with_preview(
+    version: &Version,
+    pinned: bool,
+    preview_build: bool,
+) -> Option<Version> {
+    ((!pinned && version.pre.is_empty()) || (internal(version) && preview_build))
+        .then(|| version.clone())
 }
 
 /**
@@ -57,8 +68,9 @@ The variable that points an internal build at a test feed, so the background dow
 `latest.json`, of which only `version` is read, and that version's `desktop-images.json`.
 
 Only an internal build reads it (`internal`). A stable or candidate build never does, whatever its
-environment says. It installs nothing: an internal build has no updater, so Update and restart
-refuses, and the next build is installed by hand.
+environment says. This test-feed path installs nothing: ordinary internal builds have no updater,
+so Update and restart refuses, and the next build is installed by hand. Designated preview builds
+use their configured updater feed rather than this local test-feed path.
 */
 pub const TEST_FEED: &str = "OPENBOT_TEST_UPDATE_FEED";
 
@@ -159,6 +171,20 @@ pub fn platform() -> Option<String> {
 /// `current` with a signed archive for `platform`. `Ok(None)` when there is nothing to install
 /// here. `Err` when the feed is not one at all, which is a failed check.
 pub fn newer(current: &Version, feed: &[u8], platform: &str) -> Result<Option<Version>, String> {
+    newer_on_channel(
+        current,
+        feed,
+        platform,
+        crate::update_channels::Channel::Stable,
+    )
+}
+
+pub fn newer_on_channel(
+    current: &Version,
+    feed: &[u8],
+    platform: &str,
+    channel: crate::update_channels::Channel,
+) -> Result<Option<Version>, String> {
     let feed: Value =
         serde_json::from_slice(feed).map_err(|error| format!("the feed is not JSON: {error}"))?;
     let text = feed
@@ -173,7 +199,17 @@ pub fn newer(current: &Version, feed: &[u8], platform: &str) -> Result<Option<Ve
         .ok_or("the feed lists no platforms")?;
     // Build metadata never makes a release newer, and a candidate is never offered to a stable app.
     let release = |v: &Version| (v.major, v.minor, v.patch);
-    if !version.pre.is_empty() || release(&version) <= release(current) {
+    let newer = match channel {
+        crate::update_channels::Channel::Stable => {
+            version.pre.is_empty()
+                && (release(&version) > release(current)
+                    || (release(&version) == release(current) && !current.pre.is_empty()))
+        }
+        crate::update_channels::Channel::Nightly | crate::update_channels::Channel::Dev => {
+            internal(&version) && version.cmp_precedence(current).is_gt()
+        }
+    };
+    if !newer {
         return Ok(None);
     }
     let prefix = format!("{platform}-");
@@ -195,6 +231,50 @@ pub fn check(
     endpoints: &[reqwest::Url],
     platform: &str,
 ) -> Result<Option<Version>, String> {
+    check_with_notes(current, endpoints, platform).map(|found| found.map(|release| release.version))
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Release {
+    pub version: Version,
+    pub notes: Option<String>,
+}
+
+pub fn check_with_notes(
+    current: &Version,
+    endpoints: &[reqwest::Url],
+    platform: &str,
+) -> Result<Option<Release>, String> {
+    check_on_channel(
+        current,
+        endpoints,
+        platform,
+        crate::update_channels::Channel::Stable,
+    )
+}
+
+fn release_from_feed(
+    current: &Version,
+    body: &[u8],
+    platform: &str,
+    channel: crate::update_channels::Channel,
+) -> Result<Option<Release>, String> {
+    let version = newer_on_channel(current, body, platform, channel)?;
+    let notes = serde_json::from_slice::<Value>(body).ok().and_then(|feed| {
+        feed["notes"]
+            .as_str()
+            .filter(|notes| !notes.trim().is_empty())
+            .map(str::to_owned)
+    });
+    Ok(version.map(|version| Release { version, notes }))
+}
+
+pub fn check_on_channel(
+    current: &Version,
+    endpoints: &[reqwest::Url],
+    platform: &str,
+    channel: crate::update_channels::Channel,
+) -> Result<Option<Release>, String> {
     let client = reqwest::blocking::Client::builder()
         .timeout(TIMEOUT)
         .build()
@@ -220,7 +300,7 @@ pub fn check(
                 }
                 Ok(body)
             })
-            .and_then(|body| newer(current, &body, platform));
+            .and_then(|body| release_from_feed(current, &body, platform, channel));
         match answer {
             Ok(found) => return Ok(found),
             Err(error) => last = format!("{url}: {error}"),
@@ -232,26 +312,33 @@ pub fn check(
 /// Where a build that is offered updates reads its feed, and the version it asks about.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Feed {
+    pub channel: crate::update_channels::Channel,
     pub current: Version,
     pub endpoints: Vec<reqwest::Url>,
     pub platform: String,
 }
 
 impl Feed {
-    /// This build's feed, or `None` for a build offered no updates: an internal, candidate or
-    /// pinned build (`offered_against`), one without the updater (`endpoints`), or a machine the
-    /// updater has no name for (`platform`). The schedule and a check somebody asks for both start
-    /// here, so they agree on which builds are offered anything.
+    /// This build's feed, or `None` for an ordinary internal, candidate or pinned stable build,
+    /// one without updater endpoints, or an unsupported platform. Deliberately compiled preview
+    /// internal builds are allowed by `offered_against`, including pinned preview builds.
+    /// The schedule and manual checks both start here, so they agree on discovery eligibility.
     pub fn of(version: &Version, pinned: bool, updater: Option<&Value>) -> Option<Self> {
         Some(Self {
+            channel: crate::update_channels::Channel::Stable,
             current: offered_against(version, pinned)?,
             endpoints: endpoints(updater)?,
             platform: platform()?,
         })
     }
 
+    pub fn read_with_notes(&self) -> Result<Option<Release>, String> {
+        check_on_channel(&self.current, &self.endpoints, &self.platform, self.channel)
+    }
+
     pub fn read(&self) -> Result<Option<Version>, String> {
-        check(&self.current, &self.endpoints, &self.platform)
+        self.read_with_notes()
+            .map(|found| found.map(|release| release.version))
     }
 }
 
@@ -262,6 +349,8 @@ impl Feed {
 pub enum Asked {
     /// A newer version. Named even when this person closed the banner on it, because they asked.
     Available {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        notes: Option<String>,
         version: String,
         current: String,
         /// How far it is from installing quickly (`Readiness`), when OpenBot has started on it.
@@ -275,7 +364,7 @@ pub enum Asked {
         version: String,
         current: String,
     },
-    /// This build never updates itself: an internal or candidate build, or one without the updater.
+    /// This build never updates itself: an ordinary internal or candidate build, or one without the updater.
     NotOffered {
         current: String,
     },
@@ -299,12 +388,22 @@ pub fn ask(feed: Option<&Feed>, current: &Version, known: &Known) -> Result<Aske
             current: current_text,
         });
     };
-    let answer = feed.read();
-    known.record(&answer);
+    let _check = known.begin_check()?;
+    let answer = feed.read_with_notes();
+    known.record_release(&answer);
+    if known.installing() {
+        if let Some(version) = known.newer() {
+            return Ok(Asked::Installing {
+                version: version.to_string(),
+                current: current_text,
+            });
+        }
+    }
     Ok(match answer? {
-        Some(version) => Asked::Available {
-            ready: known.readiness(&version),
-            version: version.to_string(),
+        Some(release) => Asked::Available {
+            notes: release.notes,
+            ready: known.readiness(&release.version),
+            version: release.version.to_string(),
             current: current_text,
         },
         None => Asked::UpToDate {
@@ -442,19 +541,95 @@ pub struct Installing {
     pub restarting: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum UpdatePhase {
+    Checking,
+    Downloading,
+    Verifying,
+    Installing,
+    Restarting,
+}
+
+pub struct Checking<'a>(&'a Known);
+impl Drop for Checking<'_> {
+    fn drop(&mut self) {
+        self.0
+            .checking
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 /// What the shell knows: the last good answer from the feed, an install under way, and how ready
 /// the newer version is.
 #[derive(Default)]
 pub struct Known {
+    operation: Mutex<()>,
     newer: Mutex<Option<Version>>,
+    notes: Mutex<Option<(Version, String)>>,
+    phase: Mutex<Option<UpdatePhase>>,
+    checking: std::sync::atomic::AtomicBool,
     installing: Mutex<Option<Installing>>,
     ready: Mutex<Option<(Version, Readiness)>>,
 }
 
 impl Known {
+    pub fn begin_check(&self) -> Result<Checking<'_>, String> {
+        self.checking
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+            )
+            .map_err(|_| "OpenBot is already checking for updates.".to_owned())?;
+        Ok(Checking(self))
+    }
+
+    pub fn phase(&self) -> Option<UpdatePhase> {
+        if self.installing() {
+            return *self.phase.lock().unwrap();
+        }
+        if self.checking.load(std::sync::atomic::Ordering::SeqCst) {
+            Some(UpdatePhase::Checking)
+        } else {
+            *self.phase.lock().unwrap()
+        }
+    }
+
+    pub fn set_phase(&self, phase: UpdatePhase) {
+        *self.phase.lock().unwrap() = Some(phase);
+    }
+
+    pub fn record_release(&self, answer: &Result<Option<Release>, String>) {
+        let _operation = self.operation.lock().unwrap();
+        if self.installing() {
+            return;
+        }
+        if let Ok(release) = answer {
+            *self.newer.lock().unwrap() = release.as_ref().map(|r| r.version.clone());
+            *self.notes.lock().unwrap() = release
+                .as_ref()
+                .and_then(|r| r.notes.as_ref().map(|n| (r.version.clone(), n.clone())));
+        }
+    }
+
+    pub fn notes(&self, version: &Version) -> Option<String> {
+        self.notes
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|(v, _)| v == version)
+            .map(|(_, notes)| notes.clone())
+    }
+
     /// Keep a check's answer. A failed check changes nothing: the last good answer stands, so a
     /// laptop that goes offline keeps offering what it last saw rather than forgetting it.
     pub fn record(&self, answer: &Result<Option<Version>, String>) {
+        let _operation = self.operation.lock().unwrap();
+        if self.installing() {
+            return;
+        }
         if let Ok(found) = answer {
             *self.newer.lock().unwrap() = found.clone();
         }
@@ -465,6 +640,15 @@ impl Known {
     }
 
     pub fn begin_install(&self) {
+        self.begin_install_for(None);
+    }
+
+    pub fn begin_install_for(&self, approved: Option<&Version>) {
+        let _operation = self.operation.lock().unwrap();
+        if let Some(approved) = approved {
+            *self.newer.lock().unwrap() = Some(approved.clone());
+        }
+        self.set_phase(UpdatePhase::Downloading);
         *self.installing.lock().unwrap() = Some(Installing::default());
     }
 
@@ -476,12 +660,15 @@ impl Known {
     }
 
     pub fn restarting(&self) {
+        self.set_phase(UpdatePhase::Restarting);
         if let Some(installing) = self.installing.lock().unwrap().as_mut() {
             installing.restarting = true;
         }
     }
 
     pub fn end_install(&self) {
+        let _operation = self.operation.lock().unwrap();
+        *self.phase.lock().unwrap() = None;
         *self.installing.lock().unwrap() = None;
     }
 
@@ -515,13 +702,21 @@ impl Known {
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Status {
+    /// The actual latest discovery, including an offer dismissed from the banner.
+    /// Explicit null means no release is currently available; absent on older shells.
+    pub available_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notes: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub phase: Option<UpdatePhase>,
     /// The version to offer; `None` when there is none, or this person closed the offer on it.
     pub version: Option<String>,
     /// This app's own version.
     pub current: String,
     pub installing: Option<Installing>,
-    /// Whether this build updates itself (`Feed::of` finds it a feed). An internal or candidate
-    /// build, or one without the updater, never does, and a window says so up front.
+    /// Whether this build updates itself (`Feed::of` finds it a feed). Ordinary internal builds,
+    /// candidates and builds without updater configuration never do. Deliberately compiled preview
+    /// internal builds can update; the window uses this answer rather than inferring from a version.
     pub updates_itself: bool,
     /// How ready the offered version is to install (`Readiness`), when OpenBot has started on it.
     pub ready: Option<Readiness>,
@@ -542,8 +737,10 @@ pub fn status(
     config: Option<&Path>,
     updates_itself: bool,
 ) -> Status {
+    let _operation = known.operation.lock().unwrap();
     let installing = known.installing.lock().unwrap().clone();
     let newer = known.newer();
+    let available_version = newer.as_ref().map(ToString::to_string);
     // An install under way keeps its version on screen whatever was closed before.
     let version = if installing.is_some() {
         newer
@@ -551,6 +748,9 @@ pub fn status(
         to_offer(newer.as_ref(), config.and_then(dismissed).as_ref())
     };
     Status {
+        available_version,
+        notes: version.as_ref().and_then(|v| known.notes(v)),
+        phase: known.phase(),
         ready: version.as_ref().and_then(|v| known.readiness(v)),
         version: version.map(|v| v.to_string()),
         current: current.to_string(),
@@ -1208,6 +1408,7 @@ mod tests {
         assert_eq!(
             ask(feed.as_ref(), &v("0.3.2"), &known),
             Ok(Asked::Available {
+                notes: None,
                 version: "0.3.3".into(),
                 current: "0.3.2".into(),
                 ready: None,
@@ -1251,6 +1452,7 @@ mod tests {
             serde_json::to_value(&fixed).unwrap(),
             serde_json::json!({
                 "version": null,
+                "availableVersion": null,
                 "current": "0.3.2-internal.731.gabc1234",
                 "installing": null,
                 "updatesItself": false,
@@ -1301,6 +1503,7 @@ mod tests {
         let as_json = |asked: Asked| serde_json::to_value(asked).unwrap();
         assert_eq!(
             as_json(Asked::Available {
+                notes: None,
                 version: "0.3.3".into(),
                 current: "0.3.2".into(),
                 ready: None,
@@ -1325,6 +1528,7 @@ mod tests {
     fn check_for_updates_says_what_it_found() {
         assert_eq!(
             prompt(&Ok(Asked::Available {
+                notes: None,
                 version: "0.3.3".into(),
                 current: "0.3.2".into(),
                 ready: None,
@@ -1350,5 +1554,176 @@ mod tests {
         assert!(install_failed("The download didn't finish.")
             .message
             .ends_with("Try again with Check for Updates…"));
+    }
+}
+
+#[cfg(test)]
+mod controller_tests {
+    use super::*;
+    use crate::update_channels::Channel;
+
+    #[test]
+    fn one_native_check_owns_the_checking_phase_until_it_finishes() {
+        let known = Known::default();
+        let check = known.begin_check().unwrap();
+        assert_eq!(known.phase(), Some(UpdatePhase::Checking));
+        assert!(known.begin_check().is_err());
+        drop(check);
+        assert_eq!(known.phase(), None);
+        assert!(known.begin_check().is_ok());
+    }
+
+    #[test]
+    fn install_keeps_its_offer_and_notes_when_a_background_read_finishes() {
+        let known = Known::default();
+        let first = Version::parse("2.0.0").unwrap();
+        known.record_release(&Ok(Some(Release {
+            version: first.clone(),
+            notes: Some("Approved fix".into()),
+        })));
+        known.begin_install();
+        known.record_release(&Ok(Some(Release {
+            version: Version::parse("3.0.0").unwrap(),
+            notes: Some("Unapproved release".into()),
+        })));
+        assert_eq!(known.newer(), Some(first.clone()));
+        assert_eq!(known.notes(&first).as_deref(), Some("Approved fix"));
+        known.set_phase(UpdatePhase::Verifying);
+        assert_eq!(known.phase(), Some(UpdatePhase::Verifying));
+        known.end_install();
+        assert_eq!(known.phase(), None);
+        assert_eq!(known.newer(), Some(first));
+    }
+
+    #[test]
+    fn stale_notes_do_not_describe_a_different_release_or_hide_on_network_failure() {
+        let known = Known::default();
+        let version = Version::parse("2.0.0").unwrap();
+        known.record_release(&Ok(Some(Release {
+            version: version.clone(),
+            notes: Some("Release notes".into()),
+        })));
+        known.record_release(&Err("offline".into()));
+        assert_eq!(known.notes(&version).as_deref(), Some("Release notes"));
+        known.record(&Ok(Some(Version::parse("3.0.0").unwrap())));
+        assert_eq!(
+            status(&known, &Version::parse("1.0.0").unwrap(), None, true).notes,
+            None
+        );
+    }
+
+    #[test]
+    fn preview_channels_order_the_same_internal_versions_and_stable_never_downgrades() {
+        let current = Version::parse("2.0.0-internal.42.gabc").unwrap();
+        let feed = |version: &str| {
+            serde_json::to_vec(&serde_json::json!({"version":version,"platforms":{"darwin-aarch64":{"url":"https://updates.example/app.tar.gz","signature":"signed"}}})).unwrap()
+        };
+        for channel in [Channel::Nightly, Channel::Dev] {
+            assert_eq!(
+                newer_on_channel(
+                    &current,
+                    &feed("2.0.0-internal.43.gdef"),
+                    "darwin-aarch64",
+                    channel
+                )
+                .unwrap(),
+                Some(Version::parse("2.0.0-internal.43.gdef").unwrap())
+            );
+            assert_eq!(
+                newer_on_channel(
+                    &current,
+                    &feed("2.0.0-internal.41.gdef"),
+                    "darwin-aarch64",
+                    channel
+                )
+                .unwrap(),
+                None
+            );
+        }
+        assert_eq!(
+            newer(&current, &feed("1.9.0"), "darwin-aarch64").unwrap(),
+            None
+        );
+        assert_eq!(
+            newer(&current, &feed("2.0.0"), "darwin-aarch64").unwrap(),
+            Some(Version::parse("2.0.0").unwrap())
+        );
+        assert_eq!(
+            newer(
+                &Version::parse("2.0.0").unwrap(),
+                &feed("2.0.0-internal.43.gdef"),
+                "darwin-aarch64"
+            )
+            .unwrap(),
+            None
+        );
+    }
+    #[test]
+    fn unknown_or_empty_release_notes_do_not_break_update_discovery() {
+        let current = Version::parse("1.0.0").unwrap();
+        for (notes, expected) in [
+            (serde_json::json!(null), None),
+            (serde_json::json!(42), None),
+            (serde_json::json!({"future":"shape"}), None),
+            (serde_json::json!("  "), None),
+            (serde_json::json!("Fixes a bug"), Some("Fixes a bug")),
+        ] {
+            let body = serde_json::to_vec(&serde_json::json!({"version":"2.0.0","notes":notes,"platforms":{"darwin-aarch64":{"url":"https://updates.example/app.tar.gz","signature":"signed"}}})).unwrap();
+            let release = release_from_feed(&current, &body, "darwin-aarch64", Channel::Stable)
+                .unwrap()
+                .unwrap();
+            assert_eq!(release.notes.as_deref(), expected);
+        }
+    }
+    #[test]
+    fn only_explicit_preview_builds_offer_updates_to_internal_installers() {
+        let internal = Version::parse("2.0.0-internal.42.gabc").unwrap();
+        assert_eq!(offered_against_with_preview(&internal, true, false), None);
+        assert_eq!(
+            offered_against_with_preview(&internal, true, true),
+            Some(internal)
+        );
+        assert_eq!(
+            offered_against_with_preview(&Version::parse("2.0.0-rc.1").unwrap(), true, true),
+            None
+        );
+        assert_eq!(
+            offered_against_with_preview(&Version::parse("2.0.0").unwrap(), true, true),
+            None
+        );
+    }
+    #[test]
+    fn preview_build_metadata_alone_does_not_offer_an_update() {
+        let current = Version::parse("2.0.0-internal.42.gabc+1").unwrap();
+        let body = serde_json::to_vec(&serde_json::json!({"version":"2.0.0-internal.42.gabc+2","platforms":{"darwin-aarch64":{"url":"https://updates.example/app.tar.gz","signature":"signed"}}})).unwrap();
+        for channel in [Channel::Nightly, Channel::Dev] {
+            assert_eq!(
+                newer_on_channel(&current, &body, "darwin-aarch64", channel).unwrap(),
+                None
+            );
+        }
+    }
+    #[test]
+    fn status_distinguishes_a_dismissed_release_from_a_withdrawn_offer() {
+        let known = Known::default();
+        let current = Version::parse("1.0.0").unwrap();
+        let offered = Version::parse("2.0.0").unwrap();
+        let config = crate::test_support::temp_root("update-available-version");
+        known.record(&Ok(Some(offered.clone())));
+        dismiss(&config, &offered).unwrap();
+        let dismissed =
+            serde_json::to_value(status(&known, &current, Some(&config), true)).unwrap();
+        assert_eq!(dismissed["version"], serde_json::Value::Null);
+        assert_eq!(dismissed["availableVersion"], "2.0.0");
+        known.record(&Ok(None));
+        let withdrawn =
+            serde_json::to_value(status(&known, &current, Some(&config), true)).unwrap();
+        assert_eq!(withdrawn["version"], serde_json::Value::Null);
+        assert!(withdrawn
+            .as_object()
+            .unwrap()
+            .contains_key("availableVersion"));
+        assert_eq!(withdrawn["availableVersion"], serde_json::Value::Null);
+        std::fs::remove_dir_all(config).unwrap();
     }
 }
